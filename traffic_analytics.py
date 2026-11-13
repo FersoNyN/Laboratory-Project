@@ -471,6 +471,229 @@ def render_features(settings, filters):
     count = int(saved[1]["summary"].selected_flows.sum())
     render_feature_charts(saved[1], feature, filters["interval"])
 
+PREDICTION_COLORS = {"BENIGN": COLORS["Benign"], "ATTACK": COLORS["Labeled attack"]}
+
+
+def load_security_models(settings):
+    with connect_database(settings) as connection, connection.cursor() as cursor:
+        cursor.execute("SELECT model_version, COUNT(*), MAX(predicted_at) FROM prediction_results "
+                       "GROUP BY model_version ORDER BY MAX(predicted_at) DESC, model_version")
+        return cursor.fetchall()
+
+
+def security_where(options):
+    clauses = ["p.model_version = %s", "p.attack_probability >= %s"]
+    parameters = [options["model"], options["minimum_score"]]
+    for column, key in [("p.predicted_class", "classes"), ("e.severity", "severities"), ("e.status", "statuses")]:
+        if options[key]:
+            clauses.append(column + " = ANY(%s)")
+            parameters.append(options[key])
+    if options["search"].strip():
+        clauses.append("STRPOS(LOWER(CONCAT_WS(' ', f.id::text, f.source_ip::text, f.destination_ip::text, "
+                       "f.source_port::text, f.destination_port::text, f.protocol::text, f.original_label)), LOWER(%s)) > 0")
+        parameters.append(options["search"].strip())
+    return " WHERE " + " AND ".join(clauses), parameters
+
+
+def load_security(settings, traffic_filters, options):
+    flow_where, flow_parameters = build_where(traffic_filters)
+    scope = "WITH scoped AS (SELECT * FROM network_flows" + flow_where + ") "
+    matched_where, matched_parameters = security_where(options)
+    joined = " FROM scoped f JOIN prediction_results p ON p.network_flow_id = f.id " \
+             "LEFT JOIN security_events e ON e.prediction_id = p.id "
+    with connect_database(settings) as connection, connection.cursor() as cursor:
+        # Coverage is model-specific and deliberately excludes prediction-level filters.
+        cursor.execute(scope + "SELECT COUNT(*) AS total_flows, COUNT(p.id) AS scored_flows FROM scoped f "
+                       "LEFT JOIN prediction_results p ON p.network_flow_id = f.id AND p.model_version = %s",
+                       [*flow_parameters, options["model"]])
+        total, scored = cursor.fetchone()
+        cursor.execute(scope + "SELECT p.predicted_class, COUNT(*) AS flows, COUNT(e.id) AS events"
+                       + joined + matched_where + " GROUP BY p.predicted_class ORDER BY p.predicted_class",
+                       [*flow_parameters, *matched_parameters])
+        composition = pd.DataFrame(cursor.fetchall(), columns=["predicted_class", "flows", "events"])
+        cursor.execute(scope + "SELECT date_bin(%s::interval, f.observed_at, TIMESTAMP '2000-01-01') AS bucket, "
+                       "p.predicted_class, COUNT(*)" + joined + matched_where
+                       + " AND f.observed_at IS NOT NULL GROUP BY bucket, p.predicted_class ORDER BY bucket, p.predicted_class",
+                       [*flow_parameters, INTERVALS[traffic_filters["interval"]], *matched_parameters])
+        timeline = pd.DataFrame(cursor.fetchall(), columns=["time_bucket", "predicted_class", "flows"])
+        cursor.execute(scope + "SELECT FLOOR(p.attack_probability * 10)::int AS score_bin, "
+                       "p.predicted_class, COUNT(*)" + joined + matched_where
+                       + " GROUP BY score_bin, p.predicted_class ORDER BY score_bin, p.predicted_class",
+                       [*flow_parameters, *matched_parameters])
+        scores = pd.DataFrame(cursor.fetchall(), columns=["score_bin", "predicted_class", "flows"])
+        cursor.execute(scope + "SELECT p.id, f.id, f.observed_at, f.source_ip::text, f.source_port, "
+                       "f.destination_ip::text, f.destination_port, f.protocol, f.original_label, "
+                       "p.predicted_class, p.attack_probability, e.severity, e.status, p.predicted_at, p.explanation"
+                       + joined + matched_where
+                       + " ORDER BY p.attack_probability DESC, p.id DESC LIMIT 100 OFFSET %s",
+                       [*flow_parameters, *matched_parameters, (options["page"] - 1) * 100])
+        rows = pd.DataFrame(cursor.fetchall(), columns=["prediction_id", "flow_id", "observed_at", "source_ip", "source_port",
+                            "destination_ip", "destination_port", "protocol", "source_label", "predicted_class",
+                            "attack_probability", "severity", "event_status", "predicted_at", "explanation"])
+    return dict(total=int(total), scored=int(scored), composition=composition, timeline=timeline, scores=scores, rows=rows)
+
+
+def explanation_table(explanation):
+    if not isinstance(explanation, dict):
+        return pd.DataFrame()
+    records = []
+    for rule in explanation.get("rules", []):
+        if isinstance(rule, dict):
+            records.append({"Feature": rule.get("feature"), "Value used": rule.get("value"),
+                            "Comparison": rule.get("operator"), "Threshold": rule.get("threshold"),
+                            "Missing value filled": bool(rule.get("imputed", False))})
+    return pd.DataFrame(records)
+
+
+def render_security_results(result, options, interval):
+    total, scored = result["total"], result["scored"]
+    cols = st.columns(3)
+    cols[0].metric("Traffic flows in scope", f"{total:,}")
+    cols[1].metric("Scored by selected model", f"{scored:,}")
+    cols[2].metric("Prediction coverage", f"{scored / total:.2%}" if total else "—")
+    composition = result["composition"]
+    matched = int(composition.flows.sum())
+    attacks = int(composition.loc[composition.predicted_class == "ATTACK", "flows"].sum())
+    cols = st.columns(4)
+    for col, name, count in zip(cols, ["Matching predictions", "Predicted attacks", "Predicted benign", "Linked review events"],
+                               [matched, attacks, matched - attacks, int(composition.events.sum())]):
+        col.metric(name, f"{count:,}")
+    if not matched:
+        st.info("No saved predictions match these filters.")
+        return
+    st.subheader("Predicted traffic distribution")
+    st.plotly_chart(px.bar(composition, x="predicted_class", y="flows", color="predicted_class",
+                          color_discrete_map=PREDICTION_COLORS, labels={"predicted_class": "Model prediction", "flows": "Flows"}), width="stretch")
+    timeline = result["timeline"]
+    st.subheader("Predicted attack frequency and security trends")
+    st.caption(f"Counts per {interval} using the original traffic timestamps, not the time predictions were generated.")
+    if timeline.empty:
+        st.info("Matching predictions have no recorded traffic timestamps.")
+    else:
+        freq = {"5 minutes": "5min", "15 minutes": "15min", "1 hour": "1h", "1 day": "1D"}[interval]
+        grid = pd.date_range(timeline.time_bucket.min(), timeline.time_bucket.max(), freq=freq)
+        wide = timeline.pivot(index="time_bucket", columns="predicted_class", values="flows").reindex(grid).fillna(0)
+        wide.index.name = "time_bucket"
+        chart = wide.reset_index().melt(id_vars="time_bucket", var_name="predicted_class", value_name="flows")
+        st.plotly_chart(px.line(chart, x="time_bucket", y="flows", color="predicted_class", markers=True,
+                               color_discrete_map=PREDICTION_COLORS, labels={"time_bucket": "Recorded traffic time", "flows": "Predicted flows"}), width="stretch")
+    st.subheader("Attack score distribution")
+    scores = result["scores"].copy()
+    scores["score_range"] = scores.score_bin.map(lambda value: "1.0" if value == 10 else f"{value / 10:.1f}–{(value + 1) / 10:.1f}")
+    st.caption("Ranges include lower bound and exclude upper bound.")
+    st.plotly_chart(px.bar(scores, x="score_range", y="flows", color="predicted_class", barmode="group",
+                          color_discrete_map=PREDICTION_COLORS, labels={"score_range": "Estimated attack score", "flows": "Flows"}), width="stretch")
+    st.subheader("Connections and saved predictions")
+    st.caption(f"Page {options['page']} of {max(1, (matched + 99) // 100)} · 100 rows per page, sorted by score.")
+    rows = result["rows"]
+    if rows.empty:
+        st.info("This page is beyond the matching records. Set a lower page number and load again.")
+        return
+    table = rows.drop(columns="explanation").copy()
+    table["protocol"] = table.protocol.map(protocol_name)
+    export_table(table, "zeng_security_predictions_page.csv")
+    st.subheader("Inspect a prediction / alert")
+    selected = st.selectbox("Prediction on this page", rows.prediction_id.tolist(),
+                            format_func=lambda value: f"Prediction {value} · flow {rows.loc[rows.prediction_id == value, 'flow_id'].iloc[0]}")
+    row = rows.loc[rows.prediction_id == selected].iloc[0]
+    st.write(f"**{row.source_ip}:{row.source_port} → {row.destination_ip}:{row.destination_port}**")
+    st.write(f"Prediction: **{row.predicted_class}** · attack score: **{row.attack_probability:.2%}** · "
+             f"event severity: **{row.severity or 'No event'}** · status: **{row.event_status or 'No event'}**")
+    explanation = row.explanation if isinstance(row.explanation, dict) else {}
+    rules = explanation_table(explanation)
+    st.caption("Feature comparisons the tree followed:")
+    if rules.empty:
+        st.info("No decision-path rules were stored for this prediction (the model may have a single leaf).")
+    else:
+        st.dataframe(rules, hide_index=True, width="stretch")
+    st.caption(f"Data split: {explanation.get('data_split', 'Unknown')} · "
+               f"Training records in reached leaf: {explanation.get('leaf_training_samples', 'Unknown')} · "
+               f"Missing features: {explanation.get('missing_feature_count', 'Unknown')}")
+    st.caption("Alert policy: ATTACK if score ≥ 0.5; MEDIUM severity if < 0.8 or HIGH severity if ≥ 0.8. "
+               "(These are review priorities, not verified incident severity)")
+    with st.expander("Stored explanation JSON"):
+        st.json(explanation)
+
+
+def render_security(settings, traffic_filters):
+    st.subheader("Security predictions")
+    target = (settings["host"], settings["port"], settings["dbname"], settings.get("user"))
+    if st.button("Load / refresh prediction models"):
+        try:
+            st.session_state["security_models"] = (target, load_security_models(settings))
+            st.session_state.pop("security_result", None)
+        except psycopg.Error as error:
+            st.error("Could not load prediction models.")
+            st.code(f"{error.sqlstate}: {error.diag.message_primary or 'Connection failed'}")
+            return
+    saved_models = st.session_state.get("security_models")
+    if not saved_models or saved_models[0] != target:
+        st.info("Click Load / refresh prediction models to begin.")
+        return
+    models = saved_models[1]
+    if not models:
+        st.info("No saved predictions yet. Run intrusion_detection.py predict with --save, then refresh models.")
+        return
+    with st.form("security_filters"):
+        model = st.selectbox("Model version", [row[0] for row in models])
+        classes = st.multiselect("Predicted class", ["BENIGN", "ATTACK"])
+        score = st.slider("Minimum estimated attack score", 0.0, 1.0, 0.0, 0.05)
+        severities = st.multiselect("Event severity", ["LOW", "MEDIUM", "HIGH"])
+        statuses = st.multiselect("Event status", ["NEW", "REVIEWED", "DISMISSED"])
+        search = st.text_input("Search saved predictions (flow ID, IP, port, protocol number, source label)")
+        page = st.number_input("Prediction table page", min_value=1, value=1, step=1)
+        st.caption("Empty selections include all. Selecting an event severity or status excludes predictions without events.")
+        submit = st.form_submit_button("Load security results")
+    options = dict(model=model, minimum_score=score, classes=classes, severities=severities, statuses=statuses, search=search, page=int(page))
+    signature = (target, repr(traffic_filters), repr(options))
+    if submit:
+        st.session_state.pop("security_result", None)
+        try:
+            with st.spinner("Loading security summaries and prediction records..."):
+                result = load_security(settings, traffic_filters, options)
+            st.session_state["security_result"] = (signature, result)
+        except psycopg.Error as error:
+            st.error("Could not load security results.")
+            st.code(f"{error.sqlstate}: {error.diag.message_primary or 'Database connection failed'}")
+            return
+    saved = st.session_state.get("security_result")
+    if not saved or saved[0] != signature:
+        st.info("Load security results for the selected model and applied filters.")
+        return
+    render_security_results(saved[1], options, traffic_filters["interval"])
+
+
+def render_record_browser(settings, traffic_filters):
+    st.subheader("Search individual network records")
+    st.caption("100 records are shown per page.")
+    with st.form("record_browser"):
+        search = st.text_input("Search traffic (flow ID, IP, port, protocol number, source label)")
+        page = st.number_input("Network records page", min_value=1, value=1, step=1)
+        submit = st.form_submit_button("Search network records")
+    signature = (settings["host"], settings["port"], settings["dbname"], repr(traffic_filters), search, page)
+    if submit:
+        st.session_state.pop("record_results", None)
+        where, params = build_where(traffic_filters)
+        if search.strip():
+            where += (" AND " if where else " WHERE ") + "STRPOS(LOWER(CONCAT_WS(' ', id::text, source_ip::text, destination_ip::text, source_port::text, destination_port::text, protocol::text, original_label)), LOWER(%s)) > 0"
+            params.append(search.strip())
+        try:
+            with connect_database(settings) as connection, connection.cursor() as cursor:
+                cursor.execute("SELECT COUNT(*) FROM network_flows" + where, params)
+                count = int(cursor.fetchone()[0])
+                cursor.execute("SELECT id, observed_at, source_ip::text, source_port, destination_ip::text, destination_port, protocol, original_label FROM network_flows"
+                               + where + " ORDER BY id LIMIT 100 OFFSET %s", [*params, (int(page) - 1) * 100])
+                frame = pd.DataFrame(cursor.fetchall(), columns=["flow_id", "observed_at", "source_ip", "source_port", "destination_ip", "destination_port", "protocol", "source_label"])
+            st.session_state["record_results"] = (signature, count, frame)
+        except psycopg.Error as error:
+            st.error("Network record search failed.")
+            st.code(f"{error.sqlstate}: {error.diag.message_primary or 'Connection failed'}")
+            return
+    saved = st.session_state.get("record_results")
+    if saved and saved[0] == signature:
+        st.caption(f"{saved[1]:,} matching records · page {int(page)} of {max(1, (saved[1]+99)//100)}. CSV includes this page only!")
+        export_table(saved[2], "zeng_network_records_page.csv")
+
 
 def main():
     st.set_page_config(page_title="Network Traffic Overview", page_icon="Z")
@@ -486,7 +709,7 @@ def main():
             password = st.text_input("Password", type="password")
             submitted = st.form_submit_button("Connect")
     if submitted:
-        for key in ["analytics_result", "filter_options", "db_settings", "applied_filters", "feature_result"]:
+        for key in ["analytics_result", "filter_options", "db_settings", "applied_filters", "feature_result", "security_models", "security_result", "record_results"]:
             st.session_state.pop(key, None)
         settings = dict(host=host, port=int(port), dbname=database, user=username, password=password)
         try:
@@ -546,7 +769,7 @@ def main():
     st.caption(f"Database source: {settings['dbname']} on {settings['host']}:{settings['port']} · Loaded {st.session_state['loaded_at']}")
     with st.expander("Applied filters", expanded=False):
         st.write({k: str(v) for k, v in applied.items()})
-    overview, connections, time, features_tab = st.tabs(["Overview", "Protocols & connections", "Time analysis", "Feature explorer"])
+    overview, connections, time, features_tab, security_tab, records_tab = st.tabs(["Overview", "Protocols & connections", "Time analysis", "Feature explorer", "Security predictions", "Network records"])
     with overview:
         render_overview(result["labels"], imports)
     with connections:
@@ -555,6 +778,10 @@ def main():
         render_time(result, applied["interval"])
     with features_tab:
         render_features(settings, applied)
+    with security_tab:
+        render_security(settings, applied)
+    with records_tab:
+        render_record_browser(settings, applied)
 
 
 if __name__ == "__main__":
