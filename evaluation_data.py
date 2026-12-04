@@ -1,4 +1,4 @@
-"""Read and validate a saved full-test evaluation. No model loading or database writes."""
+# task 5
 import json
 from pathlib import Path
 
@@ -32,6 +32,26 @@ def resolve_model_directory(path):
     return directory.resolve()
 
 
+def compute_metrics(frame):
+    actual = frame.actual_class.eq('ATTACK').astype(int)
+    predicted = frame.predicted_class.eq('ATTACK').astype(int)
+    matrix = confusion_matrix(actual, predicted, labels=[0, 1])
+    tn, fp, fn, tp = [int(v) for v in matrix.ravel()]
+    metrics = dict(accuracy=float(accuracy_score(actual, predicted)),
+                   precision=float(precision_score(actual, predicted, zero_division=0)),
+                   recall=float(recall_score(actual, predicted, zero_division=0)),
+                   f1=float(f1_score(actual, predicted, zero_division=0)),
+                   balanced_accuracy=float(balanced_accuracy_score(actual, predicted)),
+                   roc_auc=float(roc_auc_score(actual, frame.attack_probability)),
+                   average_precision=float(average_precision_score(actual, frame.attack_probability)),
+                   majority_baseline_accuracy=float(max(tn + fp, tp + fn) / len(frame)),
+                   brier_score=float(brier_score_loss(actual, frame.attack_probability)),
+                   false_positive_rate=fp / (tn + fp), false_negative_rate=fn / (tp + fn),
+                   true_negative=tn, false_positive=fp, false_negative=fn, true_positive=tp,
+                   confusion_matrix=matrix.tolist(), confusion_matrix_order=['BENIGN', 'ATTACK'])
+    return metrics
+
+
 def load_evaluation(path):
     directory = resolve_model_directory(path)
     metadata = json.loads((directory / 'evaluation.json').read_text(encoding='utf-8-sig'))
@@ -59,22 +79,7 @@ def load_evaluation(path):
         raise ValueError('Predictions disagree with the model threshold. Use the original test CSV.')
     if len(frame) != metadata.get('test_flows') or set(frame.actual_class) != {'BENIGN', 'ATTACK'}:
         raise ValueError('Use the complete held-out test CSV with both classes, not the dashboard prediction preview.')
-    actual = frame.actual_class.eq('ATTACK').astype(int)
-    predicted = frame.predicted_class.eq('ATTACK').astype(int)
-    matrix = confusion_matrix(actual, predicted, labels=[0, 1])
-    tn, fp, fn, tp = [int(v) for v in matrix.ravel()]
-    metrics = dict(accuracy=float(accuracy_score(actual, predicted)),
-                   precision=float(precision_score(actual, predicted, zero_division=0)),
-                   recall=float(recall_score(actual, predicted, zero_division=0)),
-                   f1=float(f1_score(actual, predicted, zero_division=0)),
-                   balanced_accuracy=float(balanced_accuracy_score(actual, predicted)),
-                   roc_auc=float(roc_auc_score(actual, frame.attack_probability)),
-                   average_precision=float(average_precision_score(actual, frame.attack_probability)),
-                   majority_baseline_accuracy=float(max(tn + fp, tp + fn) / len(frame)),
-                   brier_score=float(brier_score_loss(actual, frame.attack_probability)),
-                   false_positive_rate=fp / (tn + fp), false_negative_rate=fn / (tp + fn),
-                   true_negative=tn, false_positive=fp, false_negative=fn, true_positive=tp,
-                   confusion_matrix=matrix.tolist(), confusion_matrix_order=['BENIGN', 'ATTACK'])
+    metrics = compute_metrics(frame)
     for key, expected in metadata.get('metrics', {}).items():
         if key not in metrics:
             continue
@@ -84,6 +89,8 @@ def load_evaluation(path):
     counts = {str(k): int(v) for k, v in frame.groupby('source_label').size().items()}
     if metadata.get('test_labels') is not None and counts != metadata['test_labels']:
         raise ValueError('The source-label counts do not match the recorded full test set.')
+    actual = frame.actual_class.eq('ATTACK').astype(int)
+    predicted = frame.predicted_class.eq('ATTACK').astype(int)
     frame['outcome'] = np.select([(actual == 0) & (predicted == 0), (actual == 0) & (predicted == 1),
                                  (actual == 1) & (predicted == 0)], ['TN', 'FP', 'FN'], default='TP')
     label_rows = []
@@ -103,7 +110,10 @@ def load_evaluation(path):
 
 def load_error_details(directory, errors):
     """Optional stored paths are accepted only when they match the displayed test errors."""
-    path = Path(directory) / 'task5_evaluation' / 'error_explanations.jsonl'
+    path = Path(directory) / 'error_explanations.jsonl'
+    if not path.is_file():
+        # Read older results without requiring them to be regenerated.
+        path = Path(directory) / 'task5_evaluation' / 'error_explanations.jsonl'
     if not path.is_file():
         return {}, 'No saved error paths found. The metrics and error analysis are complete without this optional file.'
     expected = errors.set_index('network_flow_id')

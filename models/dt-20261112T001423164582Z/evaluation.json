@@ -69,14 +69,6 @@
     "false_negative": 328,
     "true_positive": 10828
   },
-  "limitations": [
-    "Within-dataset baseline, not an unseen-day or unseen-network evaluation.",
-    "Identical cleaned vectors cannot cross the split; related sessions and near duplicates still may.",
-    "Existing feature selection inspected the full dataset before this split.",
-    "A uniform sample may omit rare attacks. Scores do not establish production detection quality.",
-    "Leaf attack probabilities are uncalibrated model estimates, not real-world risk probabilities.",
-    "Original nonempty labels other than BENIGN are treated as ATTACK."
-  ],
   "source_imports": [
     {
       "batch_id": 1,

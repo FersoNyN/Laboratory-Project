@@ -104,13 +104,18 @@ def connect(args, readonly=True):
     return connection
 
 
-def collect_sample(connection, fraction, seed, max_rows):
+def collect_sample(connection, fraction, seed, max_rows, batches=None):
     X = np.empty((max_rows, len(FEATURE_NAMES)), dtype=np.float32)
     ids = np.empty(max_rows, dtype=np.int64)
     labels = []
     with connection.cursor(name='zeng_training_sample') as cursor:
         cursor.itersize = 2000
-        cursor.execute(SAMPLE_SQL, (str(seed), int(fraction * 2**32), max_rows + 1))
+        sql = SAMPLE_SQL
+        parameters = [str(seed), int(fraction * 2**32)]
+        if batches:
+            sql = sql.replace('ORDER BY id LIMIT %s', 'AND import_batch_id = ANY(%s) ORDER BY id LIMIT %s')
+            parameters.append(batches)
+        cursor.execute(sql, (*parameters, max_rows + 1))
         for n, (flow_id, label, features) in enumerate(cursor):
             if n == max_rows:
                 raise ValueError(f'Sample exceeds {max_rows:,} flows. Lower --sample-fraction or increase --max-rows; no truncated model was trained.')
@@ -202,11 +207,6 @@ def write_training_outputs(bundle, evaluation, root, fraction, seed):
     joblib.dump(bundle, directory / 'model.joblib', compress=3)
     (directory / 'evaluation.json').write_text(json.dumps(bundle['report'], indent=2), encoding='utf-8')
     evaluation.to_csv(directory / 'test_predictions.csv', index=False)
-    evaluation.loc[evaluation.actual_class != evaluation.predicted_class].to_csv(directory / 'test_errors.csv', index=False)
-    names = bundle['feature_names']
-    importance = pd.DataFrame({'feature': names, 'importance': bundle['pipeline']['tree'].feature_importances_})
-    importance.sort_values('importance', ascending=False).to_csv(directory / 'feature_importance.csv', index=False)
-    (directory / 'tree_rules.txt').write_text(export_text(bundle['pipeline']['tree'], feature_names=names, decimals=6), encoding='utf-8')
     # A convenient pointer, not a copy of or replacement for the saved version.
     (root / 'latest_model.txt').write_text(str((directory / 'model.joblib').resolve()), encoding='utf-8')
     return directory
@@ -268,10 +268,14 @@ def store_predictions(cursor, predictions):
 
 def train(args):
     with connect(args) as connection:
-        X, ids, labels = collect_sample(connection, args.sample_fraction, args.seed, args.max_rows)
+        X, ids, labels = collect_sample(connection, args.sample_fraction, args.seed, args.max_rows, args.batch)
         with connection.cursor() as cursor:
-            cursor.execute('SELECT id, source_file, source_sha256, row_count FROM import_batches ORDER BY id')
+            query = 'SELECT id, source_file, source_sha256, row_count FROM import_batches'
+            cursor.execute(query + (' WHERE id = ANY(%s)' if args.batch else '') + ' ORDER BY id',
+                           (args.batch,) if args.batch else ())
             imports = [dict(batch_id=row[0], source_file=row[1], source_sha256=row[2], row_count=row[3]) for row in cursor.fetchall()]
+            if args.batch and {item['batch_id'] for item in imports} != set(args.batch):
+                raise ValueError('One or more requested training import batches do not exist.')
     print(f'Training and evaluating on {len(ids):,} sampled flows...', flush=True)
     bundle, evaluation = fit_and_evaluate(X, ids, labels, args.seed)
     bundle['report']['source_imports'] = imports
@@ -281,13 +285,18 @@ def train(args):
     print('No database predictions or events were written by training.')
 
 
-def predict(args):
+def load_model(path):
     # Only load model files you created: joblib uses Python pickle internally.
-    bundle = joblib.load(args.model)
+    bundle = joblib.load(path)
     if bundle.get('sklearn_version') != sklearn.__version__:
         raise ValueError('The scikit-learn version differs from training. Use the training version or retrain.')
     if bundle.get('feature_names') != list(FEATURE_NAMES):
         raise ValueError('Model feature schema differs from this module.')
+    return bundle
+
+
+def predict(args):
+    bundle = load_model(args.model)
     clauses, parameters = ['id > %s'], [args.after_id]
     if args.batch:
         clauses.append('import_batch_id = ANY(%s)'); parameters.append(args.batch)
@@ -307,11 +316,11 @@ def predict(args):
             if args.save:
                 inserted, events = store_predictions(cursor, predictions)
                 print(f'Saved {inserted:,} new predictions and {events:,} new review events.')
-    args.output.parent.mkdir(parents=True, exist_ok=True)
-    with args.output.open('w', encoding='utf-8') as stream:
-        for row in predictions:
-            stream.write(json.dumps(row, allow_nan=False) + '\n')
-    print(f'Predicted {len(predictions):,} flows; output: {args.output.resolve()}')
+    counts = Counter(row['predicted_class'] for row in predictions)
+    print(f'Predicted {len(predictions):,} flows: {counts["BENIGN"]:,} BENIGN; {counts["ATTACK"]:,} ATTACK.')
+    if not args.save:
+        for row in predictions[:10]:
+            print(f'Flow {row["network_flow_id"]}: {row["predicted_class"]} · attack score {row["attack_probability"]:.2%}')
     if records:
         print(f'Last flow ID: {records[-1][0]}. Use --after-id {records[-1][0]} to continue the same scope.')
     print('Database writes enabled.' if args.save else 'Preview only: no predictions or events were saved to PostgreSQL.')
@@ -326,6 +335,7 @@ def main():
         sub.add_argument('--port', type=int, default=5432)
         sub.add_argument('--database', default='zeng_security')
         sub.add_argument('--username', default='postgres')
+        sub.add_argument('--batch', type=int, nargs='+', help='Restrict to these import batch IDs; omit to include all eligible batches')
         if name == 'train':
             sub.add_argument('--sample-fraction', type=float, default=0.1)
             sub.add_argument('--max-rows', type=int, default=300000)
@@ -334,12 +344,12 @@ def main():
         else:
             sub.add_argument('--model', type=Path, required=True)
             sub.add_argument('--scope', choices=['test', 'unseen', 'all'], default='test')
-            sub.add_argument('--batch', type=int, nargs='+')
             sub.add_argument('--after-id', type=int, default=0)
             sub.add_argument('--limit', type=int, default=1000)
             sub.add_argument('--save', action='store_true')
-            sub.add_argument('--output', type=Path, default=Path('prediction_preview.jsonl'))
     args = parser.parse_args()
+    if args.batch and any(value <= 0 for value in args.batch):
+        parser.error('--batch IDs must be positive.')
     if args.command == 'train' and (not 0 < args.sample_fraction <= 1 or args.max_rows < 50):
         parser.error('Use 0 < --sample-fraction <= 1 and --max-rows >= 50.')
     if args.command == 'predict' and (not 1 <= args.limit <= 10000 or args.after_id < 0):

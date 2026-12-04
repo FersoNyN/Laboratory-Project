@@ -406,6 +406,8 @@ def render_feature_charts(result, feature, interval):
         st.info("No flows match the applied filters.")
         return
     valid = int(summary.valid_flows.sum())
+    excluded = int(summary.excluded_flows.sum())
+    st.caption(f"{title} ({unit}) · {valid:,} valid flows · {excluded:,} excluded values.")
     if not valid:
         st.info("This feature has no usable values in the selected traffic.")
         export_table(summary, "zeng_feature_summary.csv")
@@ -472,6 +474,8 @@ def render_features(settings, filters):
     saved = st.session_state.get("feature_result")
     if not saved or saved[0] != signature:
         return
+    count = int(saved[1]["summary"].selected_flows.sum())
+    st.caption(f"Calculation scope: {mode} · {count:,} records used before excluding unavailable measurements.")
     render_feature_charts(saved[1], feature, filters["interval"])
 
 
@@ -556,7 +560,7 @@ def render_security_results(result, options, interval):
     cols[1].metric("Scored by selected model", f"{scored:,}")
     cols[2].metric("Prediction coverage", f"{scored / total:.2%}" if total else "—")
     st.caption(f"Coverage uses applied sidebar traffic filters and the selected model. {total - scored:,} flows in scope are unscored. "
-               "Unscored flows are not counted as benign. Prediction filters below do not change this coverage denominator.")
+               "Unscored flows are not counted as benign.")
     composition = result["composition"]
     matched = int(composition.flows.sum())
     attacks = int(composition.loc[composition.predicted_class == "ATTACK", "flows"].sum())
@@ -622,8 +626,6 @@ def render_security_results(result, options, interval):
                    f"Missing features: {explanation.get('missing_feature_count', 'Unknown')}")
         st.caption("Current alert policy: ATTACK at score ≥ 0.5; MEDIUM severity below 0.8, HIGH at ≥ 0.8. "
                    "These are review priorities, not verified incident severity. Event status is shown read-only.")
-        with st.expander("Stored explanation JSON"):
-            st.json(explanation)
 
 
 def render_security(settings, traffic_filters):
@@ -738,14 +740,21 @@ def apply_design():
 def render_evaluation_results(result):
     metadata, metrics = result["metadata"], result["metrics"]
     frame, labels = result["frame"], result["labels"]
-    st.caption(f"Model {metadata.get('model_version', 'Unknown')} · {len(frame):,} held-out flows · threshold {metadata['threshold']:g}")
-    st.caption("Within-dataset evaluation. Attack scores are uncalibrated; performance on another network has not been established.")
+    batch_evaluation = metadata.get("evaluation_kind") == "new_import_batches"
+    population = "new-import evaluation flows" if batch_evaluation else "held-out test flows"
+    st.caption(f"Model {metadata.get('model_version', 'Unknown')} · {len(frame):,} {population} · threshold {metadata['threshold']:g}")
+    if batch_evaluation:
+        names = ", ".join(f"{item['batch_id']}: {item['source_file']}" for item in metadata.get("source_imports", []))
+        st.caption(f"Evaluated imports: {names}. Model unchanged; these row IDs were outside its saved training/test sample. "
+                   "Related traffic or duplicate feature vectors may still overlap. Attack scores are uncalibrated.")
+    else:
+        st.caption("Within-dataset evaluation. Attack scores are uncalibrated; performance on another network has not been established.")
     columns = st.columns(4)
     for col, name, key in zip(columns, ["Accuracy", "Attack precision", "Attack recall", "F1-score"], ["accuracy", "precision", "recall", "f1"]):
         col.metric(name, f"{metrics[key]:.2%}")
     st.caption(f"Training: {int(metadata['train_flows']):,} flows · "
                f"Majority-class baseline accuracy: {metrics['majority_baseline_accuracy']:.2%}. "
-               "These metrics use the full test set, regardless of traffic or error-table filters.")
+               "These metrics use the complete loaded evaluation, regardless of traffic or error-table filters.")
     performance, errors_tab = st.tabs(["Performance", "Error analysis"])
     with performance:
         left, right = st.columns([1.25, 1])
@@ -793,7 +802,7 @@ def render_evaluation_results(result):
                    "Zero test support means not measured; rates based on very few flows are uncertain.")
         unseen = attack_labels.loc[attack_labels.test_flows == 0, "source_label"].tolist()
         if unseen:
-            st.info("No held-out examples: " + ", ".join(unseen))
+            st.info("No evaluation examples: " + ", ".join(unseen))
         if not tested.empty:
             missed_all = tested.loc[tested.correct_rate == 0, "source_label"].tolist()
             if missed_all:
@@ -808,9 +817,9 @@ def render_evaluation_results(result):
     with errors_tab:
         all_errors = frame.loc[frame.outcome.isin(["FP", "FN"])].copy()
         st.subheader("False positives and false negatives")
-        st.caption(f"{len(all_errors):,} errors from the full held-out test set. Filters below affect the error table only.")
+        st.caption(f"{len(all_errors):,} errors from the complete loaded evaluation. Filters below affect the error table only.")
         if all_errors.empty:
-            st.success("No errors occurred in this held-out test set.")
+            st.success("No errors occurred in this evaluation.")
             return
         col1,col2 = st.columns(2)
         kind = col1.selectbox("Error type", ["All errors", "False positives", "False negatives"])
@@ -871,7 +880,7 @@ def render_evaluation():
     with st.expander("Load a saved evaluation", expanded="evaluation_result" not in st.session_state):
         with st.form("evaluation_source"):
             path = st.text_input("Model results folder", value="models",
-                                 help="Use models to resolve latest_model.txt, or enter the folder containing evaluation.json and test_predictions.csv.")
+                                 help="Use models for the latest model's original test set, or enter a new-batch evaluation folder containing evaluation.json and test_predictions.csv.")
             submitted = st.form_submit_button("Load / refresh evaluation", type="primary")
     if submitted:
         st.session_state.pop("evaluation_result", None)

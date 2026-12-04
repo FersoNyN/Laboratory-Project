@@ -56,10 +56,11 @@ def sha256_file(path):
     return digest.hexdigest()
 
 
-def parse_row(row, batch_id, row_number, feature_names, jsonb):
+def parse_row(row, batch_id, row_number, feature_names, jsonb, retained_features=None):
     features = {
         name: finite_number(value)
         for name, value in zip(feature_names, row[7:-1], strict=True)
+        if retained_features is None or name in retained_features
     }
     return (
         batch_id,
@@ -87,6 +88,7 @@ def main():
     # Delay the dependency import so parsing helpers can be checked independently.
     import psycopg
     from psycopg.types.json import Jsonb
+    from intrusion_detection import FEATURE_NAMES
 
     file_hash = sha256_file(path)  #TODO: changed encoding below this from utf-8-sig to latin-1 because of a character problem during import batch 9
     with path.open("r", encoding="utf-8-sig", newline="") as source:
@@ -101,6 +103,12 @@ def main():
         feature_names = normalized_feature_names(headers)
         if len(set(feature_names)) != len(feature_names):
             raise ValueError("Two feature columns have the same normalized name")
+        missing = sorted(set(FEATURE_NAMES) - set(feature_names))
+        if missing:
+            raise ValueError(f"This CSV does not provide the required feature schema. Missing: {missing}. "
+                             "A different dataset needs a verified feature/unit and label mapping before import.")
+        retained = set(FEATURE_NAMES)
+        print(f"Storing {len(retained)} model features; omitting {len(feature_names) - len(retained)} other statistics.")
 
         with psycopg.connect(
             dbname="zeng_security", host="localhost", port=5432,
@@ -129,7 +137,7 @@ def main():
                         if len(row) != len(headers):
                             raise ValueError(f"CSV line {line_number}: expected {len(headers)} columns, got {len(row)}")
                         try:
-                            values = parse_row(row, batch_id, line_number, feature_names, Jsonb)
+                            values = parse_row(row, batch_id, line_number, feature_names, Jsonb, retained)
                         except (ValueError, OverflowError) as exc:
                             raise ValueError(f"CSV line {line_number}: {exc}") from exc
                         copy.write_row(values)
