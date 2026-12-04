@@ -2,6 +2,10 @@
 #To run: py -m streamlit run traffic_analytics.py
 
 from datetime import datetime
+from pathlib import Path
+import json
+import plotly.graph_objects as go
+from evaluation_data import load_evaluation, load_error_details
 import pandas as pd
 import plotly.express as px
 import psycopg
@@ -468,8 +472,8 @@ def render_features(settings, filters):
     saved = st.session_state.get("feature_result")
     if not saved or saved[0] != signature:
         return
-    count = int(saved[1]["summary"].selected_flows.sum())
     render_feature_charts(saved[1], feature, filters["interval"])
+
 
 PREDICTION_COLORS = {"BENIGN": COLORS["Benign"], "ATTACK": COLORS["Labeled attack"]}
 
@@ -551,6 +555,8 @@ def render_security_results(result, options, interval):
     cols[0].metric("Traffic flows in scope", f"{total:,}")
     cols[1].metric("Scored by selected model", f"{scored:,}")
     cols[2].metric("Prediction coverage", f"{scored / total:.2%}" if total else "—")
+    st.caption(f"Coverage uses applied sidebar traffic filters and the selected model. {total - scored:,} flows in scope are unscored. "
+               "Unscored flows are not counted as benign. Prediction filters below do not change this coverage denominator.")
     composition = result["composition"]
     matched = int(composition.flows.sum())
     attacks = int(composition.loc[composition.predicted_class == "ATTACK", "flows"].sum())
@@ -558,6 +564,8 @@ def render_security_results(result, options, interval):
     for col, name, count in zip(cols, ["Matching predictions", "Predicted attacks", "Predicted benign", "Linked review events"],
                                [matched, attacks, matched - attacks, int(composition.events.sum())]):
         col.metric(name, f"{count:,}")
+    st.caption("The following totals, charts, and table use both traffic and prediction filters. "
+               "Source labels are dataset ground truth; predicted classes are model outputs. Scores are uncalibrated estimates.")
     if not matched:
         st.info("No saved predictions match these filters.")
         return
@@ -566,7 +574,8 @@ def render_security_results(result, options, interval):
                           color_discrete_map=PREDICTION_COLORS, labels={"predicted_class": "Model prediction", "flows": "Flows"}), width="stretch")
     timeline = result["timeline"]
     st.subheader("Predicted attack frequency and security trends")
-    st.caption(f"Counts per {interval} using the original traffic timestamps, not the time predictions were generated.")
+    st.caption(f"Counts per {interval} using the original traffic timestamps, not the time predictions were generated. "
+               "Lines describe scored traffic only. Gaps have no recorded scored flows; they do not establish monitoring coverage.")
     if timeline.empty:
         st.info("Matching predictions have no recorded traffic timestamps.")
     else:
@@ -580,11 +589,12 @@ def render_security_results(result, options, interval):
     st.subheader("Attack score distribution")
     scores = result["scores"].copy()
     scores["score_range"] = scores.score_bin.map(lambda value: "1.0" if value == 10 else f"{value / 10:.1f}–{(value + 1) / 10:.1f}")
-    st.caption("Ranges include lower bound and exclude upper bound.")
+    st.caption("Ranges include their lower bound and exclude their upper bound. A score of 1.0 has its own bin.")
     st.plotly_chart(px.bar(scores, x="score_range", y="flows", color="predicted_class", barmode="group",
                           color_discrete_map=PREDICTION_COLORS, labels={"score_range": "Estimated attack score", "flows": "Flows"}), width="stretch")
     st.subheader("Connections and saved predictions")
-    st.caption(f"Page {options['page']} of {max(1, (matched + 99) // 100)} · 100 rows per page, sorted by score.")
+    st.caption(f"Page {options['page']} of {max(1, (matched + 99) // 100)} · 100 rows per page, sorted by score. "
+               "Search runs over all matching saved predictions; CSV downloads contain the displayed page only.")
     rows = result["rows"]
     if rows.empty:
         st.info("This page is beyond the matching records. Set a lower page number and load again.")
@@ -592,31 +602,34 @@ def render_security_results(result, options, interval):
     table = rows.drop(columns="explanation").copy()
     table["protocol"] = table.protocol.map(protocol_name)
     export_table(table, "zeng_security_predictions_page.csv")
-    st.subheader("Inspect a prediction / alert")
-    selected = st.selectbox("Prediction on this page", rows.prediction_id.tolist(),
-                            format_func=lambda value: f"Prediction {value} · flow {rows.loc[rows.prediction_id == value, 'flow_id'].iloc[0]}")
-    row = rows.loc[rows.prediction_id == selected].iloc[0]
-    st.write(f"**{row.source_ip}:{row.source_port} → {row.destination_ip}:{row.destination_port}**")
-    st.write(f"Prediction: **{row.predicted_class}** · attack score: **{row.attack_probability:.2%}** · "
-             f"event severity: **{row.severity or 'No event'}** · status: **{row.event_status or 'No event'}**")
-    explanation = row.explanation if isinstance(row.explanation, dict) else {}
-    rules = explanation_table(explanation)
-    st.caption("Feature comparisons the tree followed:")
-    if rules.empty:
-        st.info("No decision-path rules were stored for this prediction (the model may have a single leaf).")
-    else:
-        st.dataframe(rules, hide_index=True, width="stretch")
-    st.caption(f"Data split: {explanation.get('data_split', 'Unknown')} · "
-               f"Training records in reached leaf: {explanation.get('leaf_training_samples', 'Unknown')} · "
-               f"Missing features: {explanation.get('missing_feature_count', 'Unknown')}")
-    st.caption("Alert policy: ATTACK if score ≥ 0.5; MEDIUM severity if < 0.8 or HIGH severity if ≥ 0.8. "
-               "(These are review priorities, not verified incident severity)")
-    with st.expander("Stored explanation JSON"):
-        st.json(explanation)
+    with st.expander("Inspect an individual prediction / alert", expanded=False):
+        selected = st.selectbox("Prediction on this page", rows.prediction_id.tolist(),
+                                format_func=lambda value: f"Prediction {value} · flow {rows.loc[rows.prediction_id == value, 'flow_id'].iloc[0]}")
+        row = rows.loc[rows.prediction_id == selected].iloc[0]
+        st.write(f"**{row.source_ip}:{row.source_port} → {row.destination_ip}:{row.destination_port}**")
+        st.write(f"Prediction: **{row.predicted_class}** · attack score: **{row.attack_probability:.2%}** · "
+                 f"event severity: **{row.severity or 'No event'}** · status: **{row.event_status or 'No event'}**")
+        explanation = row.explanation if isinstance(row.explanation, dict) else {}
+        rules = explanation_table(explanation)
+        st.caption("These are the feature comparisons the tree followed, in source feature units. "
+                   "All conditions on the path apply together; they explain the model decision, not the cause of an attack.")
+        if rules.empty:
+            st.info("No decision-path rules were stored for this prediction (the model may have a single leaf).")
+        else:
+            st.dataframe(rules, hide_index=True, width="stretch")
+        st.caption(f"Data split: {explanation.get('data_split', 'Unknown')} · "
+                   f"Training records in reached leaf: {explanation.get('leaf_training_samples', 'Unknown')} · "
+                   f"Missing features: {explanation.get('missing_feature_count', 'Unknown')}")
+        st.caption("Current alert policy: ATTACK at score ≥ 0.5; MEDIUM severity below 0.8, HIGH at ≥ 0.8. "
+                   "These are review priorities, not verified incident severity. Event status is shown read-only.")
+        with st.expander("Stored explanation JSON"):
+            st.json(explanation)
 
 
 def render_security(settings, traffic_filters):
     st.subheader("Security predictions")
+    st.caption("Inspect saved model predictions and linked review events. Apply sidebar traffic filters first, "
+               "then load this view. This page does not run or retrain the classifier.")
     target = (settings["host"], settings["port"], settings["dbname"], settings.get("user"))
     if st.button("Load / refresh prediction models"):
         try:
@@ -665,7 +678,8 @@ def render_security(settings, traffic_filters):
 
 def render_record_browser(settings, traffic_filters):
     st.subheader("Search individual network records")
-    st.caption("100 records are shown per page.")
+    st.caption("Search across the database using applied sidebar traffic filters, including flows without predictions. "
+               "100 records are shown per page.")
     with st.form("record_browser"):
         search = st.text_input("Search traffic (flow ID, IP, port, protocol number, source label)")
         page = st.number_input("Network records page", min_value=1, value=1, step=1)
@@ -691,23 +705,202 @@ def render_record_browser(settings, traffic_filters):
             return
     saved = st.session_state.get("record_results")
     if saved and saved[0] == signature:
-        st.caption(f"{saved[1]:,} matching records · page {int(page)} of {max(1, (saved[1]+99)//100)}. CSV includes this page only!")
+        st.caption(f"{saved[1]:,} matching records · page {int(page)} of {max(1, (saved[1]+99)//100)}. CSV includes this page only.")
         export_table(saved[2], "zeng_network_records_page.csv")
 
 
-def main():
-    st.set_page_config(page_title="Network Traffic Overview", page_icon="Z")
-    st.caption("Z-ENG: Network Intrusion Detection and Security Analytics Dashboard")
-    st.title("Network Traffic Overview")
-    with st.sidebar:
-        st.header("Connect to the Database")
+PAGE_DESCRIPTIONS = {
+    "Overview": "Traffic composition and dataset-label summaries.",
+    "Traffic explorer": "Protocols, connection patterns, recorded-time trends and individual flows.",
+    "Feature explorer": "Inspect statistical measurements across the selected traffic.",
+    "Security predictions": "Saved model outputs, review priorities and individual decision rules.",
+    "Model evaluation": "Full held-out test performance and false-positive / false-negative analysis.",
+}
+
+
+def apply_design():
+    st.markdown("""<style>
+      .stMainBlockContainer {max-width:1480px;padding-top:2rem;padding-bottom:3rem;}
+      h1 {font-size:2.2rem !important;letter-spacing:-.04em;font-weight:720 !important;}
+      h2,h3 {letter-spacing:-.025em;}
+      [data-testid="stMetric"] {border:1px solid rgba(140,160,180,.20);border-radius:12px;padding:18px 20px;}
+      [data-testid="stMetricLabel"] {font-size:.87rem;font-weight:500;}
+      [data-testid="stMetricValue"] {font-size:1.9rem;font-variant-numeric:tabular-nums;}
+      [data-testid="stForm"] {border-radius:12px;}
+      [data-testid="stSidebar"] h2 {font-size:1.1rem;}
+      [data-testid="stSidebar"] [role="radiogroup"] {gap:8px;}
+      [data-testid="stSidebar"] [role="radiogroup"] label {padding:6px 0;}
+      [data-testid="stDataFrame"] {border-radius:10px;overflow:hidden;}
+      [data-testid="stExpander"] {border-radius:10px;}
+    </style>""", unsafe_allow_html=True)
+
+
+def render_evaluation_results(result):
+    metadata, metrics = result["metadata"], result["metrics"]
+    frame, labels = result["frame"], result["labels"]
+    st.caption(f"Model {metadata.get('model_version', 'Unknown')} · {len(frame):,} held-out flows · threshold {metadata['threshold']:g}")
+    st.caption("Within-dataset evaluation. Attack scores are uncalibrated; performance on another network has not been established.")
+    columns = st.columns(4)
+    for col, name, key in zip(columns, ["Accuracy", "Attack precision", "Attack recall", "F1-score"], ["accuracy", "precision", "recall", "f1"]):
+        col.metric(name, f"{metrics[key]:.2%}")
+    st.caption(f"Training: {int(metadata['train_flows']):,} flows · "
+               f"Majority-class baseline accuracy: {metrics['majority_baseline_accuracy']:.2%}. "
+               "These metrics use the full test set, regardless of traffic or error-table filters.")
+    performance, errors_tab = st.tabs(["Performance", "Error analysis"])
+    with performance:
+        left, right = st.columns([1.25, 1])
+        with left:
+            st.subheader("Confusion matrix")
+            mode = st.radio("Matrix display", ["Counts", "Row percentages"], horizontal=True)
+            matrix = pd.DataFrame(metrics["confusion_matrix"]).to_numpy()
+            row_percent = matrix / matrix.sum(axis=1, keepdims=True) * 100
+            text = [[f"{matrix[i,j]:,}" if mode == "Counts" else f"{row_percent[i,j]:.2f}%" for j in range(2)] for i in range(2)]
+            fig = go.Figure(go.Heatmap(z=matrix if mode == "Counts" else row_percent,
+                     x=["Predicted BENIGN", "Predicted ATTACK"], y=["Actual BENIGN", "Actual ATTACK"],
+                     text=text, texttemplate="%{text}", colorscale="Blues", showscale=False,
+                     hovertemplate="%{y}<br>%{x}<br>%{text}<extra></extra>"))
+            fig.update_layout(height=350, margin=dict(t=20,b=20,l=10,r=10), yaxis_autorange="reversed")
+            st.plotly_chart(fig, width="stretch")
+        with right:
+            st.subheader("Where the model makes mistakes")
+            cols = st.columns(2)
+            cols[0].metric("False positives", f"{metrics['false_positive']:,}")
+            cols[1].metric("False negatives", f"{metrics['false_negative']:,}")
+            st.write(f"**{metrics['false_positive_rate']:.2%}** of benign test flows were flagged as attacks.")
+            st.write(f"**{metrics['false_negative_rate']:.2%}** of attack test flows were missed.")
+            st.caption("False positives create unnecessary review work. False negatives fail to raise an attack alert.")
+        with st.expander("Additional metrics and evaluation setup"):
+            supplementary = pd.DataFrame([(name, metrics[key]) for name, key in [
+                ("Balanced accuracy", "balanced_accuracy"), ("ROC AUC", "roc_auc"),
+                ("Average precision", "average_precision"), ("Brier score", "brier_score")]], columns=["Metric", "Value"])
+            st.dataframe(supplementary, hide_index=True, width="stretch")
+            st.write(f"Split: {metadata.get('split', 'Not recorded')}")
+            st.write(f"Seed: {metadata.get('random_seed', 'Not recorded')} · Sample fraction: {metadata.get('sample_fraction', 'Not recorded')}")
+            st.caption("Brier score measures squared probability error (lower is better). It does not by itself establish calibration.")
+        st.subheader("Attack detection by source label")
+        attack_labels = labels.loc[labels.source_label.str.strip().str.upper() != "BENIGN"].copy()
+        tested = attack_labels.loc[attack_labels.test_flows > 0].sort_values("correct_rate")
+        if not tested.empty:
+            tested["detection_percent"] = tested.correct_rate * 100
+            tested["Result"] = tested.support
+            fig = px.bar(tested, x="detection_percent", y="source_label", orientation="h", color="Result",
+                         color_discrete_map={"Tested": COLORS["Benign"], "Small sample (<20)": "#E6B75A"},
+                         hover_data=["test_flows", "false_negative"],
+                         labels={"detection_percent": "Detected as ATTACK (%)", "source_label": ""})
+            fig.update_layout(height=max(340, 28*len(tested)+90), xaxis_range=[0,100], legend_orientation="h")
+            st.plotly_chart(fig, width="stretch")
+        st.caption("This is binary attack detection grouped by the original label, not multiclass classification. "
+                   "Zero test support means not measured; rates based on very few flows are uncertain.")
+        unseen = attack_labels.loc[attack_labels.test_flows == 0, "source_label"].tolist()
+        if unseen:
+            st.info("No held-out examples: " + ", ".join(unseen))
+        if not tested.empty:
+            missed_all = tested.loc[tested.correct_rate == 0, "source_label"].tolist()
+            if missed_all:
+                st.warning("No tested flows were detected for: " + ", ".join(missed_all))
+        display = labels.rename(columns={"source_label": "Source label", "test_flows": "Test flows", "correct": "Correct",
+                                        "false_positive": "False positives", "false_negative": "False negatives",
+                                        "correct_rate": "Correct rate", "support": "Evidence"})
+        st.dataframe(display[["Source label", "Test flows", "Correct", "False positives", "False negatives", "Correct rate", "Evidence"]],
+                     hide_index=True, width="stretch", column_config={"Correct rate": st.column_config.ProgressColumn("Correct rate", min_value=0., max_value=1., format="%.3f")})
+        st.download_button("Download per-label results", labels.to_csv(index=False).encode('utf-8-sig'),
+                           file_name="per_label_evaluation.csv", mime="text/csv")
+    with errors_tab:
+        all_errors = frame.loc[frame.outcome.isin(["FP", "FN"])].copy()
+        st.subheader("False positives and false negatives")
+        st.caption(f"{len(all_errors):,} errors from the full held-out test set. Filters below affect the error table only.")
+        if all_errors.empty:
+            st.success("No errors occurred in this held-out test set.")
+            return
+        col1,col2 = st.columns(2)
+        kind = col1.selectbox("Error type", ["All errors", "False positives", "False negatives"])
+        selected_labels = col2.multiselect("Original labels", sorted(all_errors.source_label.unique()))
+        search = st.text_input("Search test flow ID")
+        view = all_errors
+        if kind != "All errors":
+            view = view.loc[view.outcome == ("FP" if kind == "False positives" else "FN")]
+        if selected_labels:
+            view = view.loc[view.source_label.isin(selected_labels)]
+        if search.strip():
+            view = view.loc[view.network_flow_id.astype(str).str.contains(search.strip(), regex=False)]
+        sort_mode = st.selectbox("Order errors", ["Most confident mistakes", "Flow ID"])
+        view = view.copy()
+        view["mistake_confidence"] = view.attack_probability.where(view.outcome == "FP", 1-view.attack_probability)
+        view = view.sort_values(["mistake_confidence", "network_flow_id"], ascending=[False, True]) if sort_mode == "Most confident mistakes" else view.sort_values("network_flow_id")
+        pages = max(1, (len(view)+99)//100)
+        page = st.number_input("Error table page", min_value=1, value=1, step=1)
+        st.caption(f"{len(view):,} matching errors · page {page} of {pages}. Scores near 1 for false positives, or near 0 for missed attacks, indicate confident mistakes.")
+        visible = view.iloc[(int(page)-1)*100:int(page)*100].drop(columns="mistake_confidence")
+        st.dataframe(visible, hide_index=True, width="stretch")
+        if int(page) > pages:
+            st.info("Choose a lower page number to see matching records.")
+        st.download_button("Download all matching errors", view.drop(columns="mistake_confidence").to_csv(index=False).encode('utf-8-sig'),
+                           file_name="filtered_test_errors.csv", mime="text/csv")
+        st.download_button("Download evaluation metrics", json.dumps({"model_version": metadata.get('model_version'), "metrics": metrics}, indent=2).encode(),
+                           file_name="evaluation_metrics.json", mime="application/json")
+        if st.checkbox("Inspect a decision path for an error", value=False):
+            if visible.empty:
+                st.info("No errors on this page to inspect.")
+                return
+            signature = (result["directory"], metadata.get("model_version"))
+            cached = st.session_state.get("evaluation_paths")
+            if not cached or cached[0] != signature:
+                try:
+                    details, notice = load_error_details(result["directory"], all_errors)
+                    st.session_state["evaluation_paths"] = (signature, details, notice)
+                except (ValueError, OSError, TypeError) as error:
+                    st.error(f"Could not read the optional error paths: {error}")
+                    return
+                cached = st.session_state["evaluation_paths"]
+            if cached[2]:
+                st.info(cached[2])
+            flow_id = st.selectbox("Error on this page", visible.network_flow_id.tolist())
+            detail = cached[1].get(int(flow_id))
+            if detail is None:
+                st.info("No matching saved decision path for this record. The test error and metrics remain available.")
+            else:
+                explanation = detail["explanation"]
+                st.write(f"**{detail['actual_class']} → {detail['predicted_class']}** · attack score **{detail['attack_probability']:.2%}**")
+                st.dataframe(explanation_table(explanation), hide_index=True, width="stretch")
+                st.caption("These comparisons explain the model's decision, not a causal explanation of the traffic. Values use original feature units.")
+                with st.expander("Connection context and stored explanation"):
+                    st.json(detail)
+
+
+def render_evaluation():
+    with st.expander("Load a saved evaluation", expanded="evaluation_result" not in st.session_state):
+        with st.form("evaluation_source"):
+            path = st.text_input("Model results folder", value="models",
+                                 help="Use models to resolve latest_model.txt, or enter the folder containing evaluation.json and test_predictions.csv.")
+            submitted = st.form_submit_button("Load / refresh evaluation", type="primary")
+    if submitted:
+        st.session_state.pop("evaluation_result", None)
+        st.session_state.pop("evaluation_paths", None)
+        try:
+            with st.spinner("Validating the full test set and calculating metrics..."):
+                result = load_evaluation(path)
+            st.session_state["evaluation_result"] = result
+        except (ValueError, OSError, KeyError, TypeError) as error:
+            st.error(f"Evaluation could not be loaded: {error}")
+            return
+    result = st.session_state.get("evaluation_result")
+    if result is None:
+        st.info("Load your existing model results to view the full evaluation here. A database connection is not required.")
+        st.caption("Required files: evaluation.json and test_predictions.csv. Saved error paths are optional. No retraining is needed.")
+        return
+    render_evaluation_results(result)
+
+
+def render_connection():
+    current_connection = st.session_state.get("db_settings", {})
+    with st.sidebar.expander("Database connection", expanded="db_settings" not in st.session_state):
         with st.form("database_connection"):
-            host = st.text_input("Host", value="localhost")
-            port = st.number_input("Port", min_value=1, max_value=65535, value=5432)
-            database = st.text_input("Database name", value="zeng_security")
-            username = st.text_input("Username", value="postgres")
+            host = st.text_input("Host", value=current_connection.get("host", "localhost"))
+            port = st.number_input("Port", min_value=1, max_value=65535, value=current_connection.get("port", 5432))
+            database = st.text_input("Database name", value=current_connection.get("dbname", "zeng_security"))
+            username = st.text_input("Username", value=current_connection.get("user", "postgres"))
             password = st.text_input("Password", type="password")
-            submitted = st.form_submit_button("Connect")
+            submitted = st.form_submit_button("Connect / refresh", type="primary")
     if submitted:
         for key in ["analytics_result", "filter_options", "db_settings", "applied_filters", "feature_result", "security_models", "security_result", "record_results"]:
             st.session_state.pop(key, None)
@@ -717,71 +910,102 @@ def main():
                 options = load_filter_options(settings)
             st.session_state["db_settings"] = settings
             st.session_state["filter_options"] = options
-        except psycopg.Error:
-            st.error("Could not read the database. Check the connection details, schema, and PostgreSQL server.")
-    if "db_settings" not in st.session_state:
-        st.write("Enter your database connection details in the sidebar, then click **Connect**.")
-        return
-    imports, protocols, labels, bounds = st.session_state["filter_options"]
-    with st.sidebar:
-        st.header("Traffic filters")
-        st.caption("Empty selections include all values. Apply filters to update every view.")
+        except psycopg.Error as error:
+            st.error("Could not connect to the traffic database.")
+            st.code(f"{error.sqlstate}: {error.diag.message_primary or 'Check connection details and server status'}")
+    return st.session_state.get("db_settings")
+
+
+def render_traffic_filters(options):
+    imports, protocols, labels, bounds = options
+    current = st.session_state.get("applied_filters", {})
+    with st.sidebar.expander("Traffic filters", expanded=True):
+        st.caption("Applies to traffic and saved predictions. Empty selections include all values.")
         with st.form("traffic_filters"):
             names = dict(zip(imports.batch_id, imports.source_file))
-            batches = st.multiselect("Imported files", imports.batch_id.tolist(), format_func=lambda x: f"{x}: {names[x]}")
-            selected_protocols = st.multiselect("Protocols", protocols, format_func=protocol_name,
-                help="ICMP uses protocol 1. Value 0 is retained as exported by the dataset; it is not verified ICMP. In the IANA registry, 0 denotes HOPOPT.")
-            selected_labels = st.multiselect("Source labels", labels)
-            limit_port = st.checkbox("Filter destination port")
-            destination_port = st.number_input("Destination port", 0, 65535, 443)
-            limit_time = st.checkbox("Filter recorded time")
+            batches = st.multiselect("Imported files", imports.batch_id.tolist(), default=current.get("batches", []), format_func=lambda x: f"{x}: {names[x]}")
+            selected_protocols = st.multiselect("Protocols", protocols, default=current.get("protocols", []), format_func=protocol_name,
+                help="ICMP uses 1. Dataset value 0 is retained as other/unclassified, not verified ICMP.")
+            selected_labels = st.multiselect("Source labels", labels, default=current.get("labels", []))
+            limit_port = st.checkbox("Filter destination port", value=current.get("port") is not None)
+            destination_port = st.number_input("Destination port", 0, 65535, current["port"] if current.get("port") is not None else 443)
+            limit_time = st.checkbox("Filter recorded time", value=current.get("start") is not None)
             minimum, maximum = bounds
             fallback = datetime(2017, 7, 3)
-            start = st.text_input("Start (inclusive)", value=str(minimum or fallback), help="YYYY-MM-DD HH:MM:SS")
-            end = st.text_input("End (exclusive)", value=str((maximum + pd.Timedelta(seconds=1)) if maximum else fallback), help="YYYY-MM-DD HH:MM:SS")
-            interval = st.selectbox("Time interval", list(INTERVALS), index=2)
-            apply = st.form_submit_button("Apply filters / refresh")
-    if apply or "analytics_result" not in st.session_state:
+            start = st.text_input("Start (inclusive)", value=str(current.get("start") or minimum or fallback))
+            end = st.text_input("End (exclusive)", value=str(current.get("end") or (maximum + pd.Timedelta(seconds=1) if maximum else fallback)))
+            interval = st.selectbox("Time interval", list(INTERVALS), index=list(INTERVALS).index(current.get("interval", "1 hour")))
+            apply = st.form_submit_button("Apply filters / refresh", type="primary")
+    if apply or "applied_filters" not in st.session_state:
         try:
             start_value = datetime.fromisoformat(start) if limit_time else None
             end_value = datetime.fromisoformat(end) if limit_time else None
             if limit_time and (start_value.tzinfo is not None or end_value.tzinfo is not None or start_value >= end_value):
-                raise ValueError("Use a start earlier than the end, with no time-zone offset.")
+                raise ValueError()
         except ValueError:
             st.error("Enter valid timestamps (YYYY-MM-DD HH:MM:SS), with start before end and no time-zone offset.")
-            return
-        filters = dict(batches=batches, protocols=selected_protocols, labels=selected_labels,
-                       port=int(destination_port) if limit_port else None,
-                       start=start_value, end=end_value, interval=interval)
-        try:
-            with st.spinner("Calculating filtered summaries in PostgreSQL..."):
-                result = load_analytics(st.session_state["db_settings"], filters)
-            st.session_state.pop("feature_result", None)
-            st.session_state["analytics_result"] = result
-            st.session_state["applied_filters"] = filters
-            st.session_state["loaded_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        except psycopg.Error:
-            st.error("The analytics query failed or exceeded 120 seconds. Check the database and try a smaller selection.")
-            return
-    result = st.session_state["analytics_result"]
-    applied = st.session_state["applied_filters"]
-    settings = st.session_state["db_settings"]
-    st.caption(f"Database source: {settings['dbname']} on {settings['host']}:{settings['port']} · Loaded {st.session_state['loaded_at']}")
-    with st.expander("Applied filters", expanded=False):
-        st.write({k: str(v) for k, v in applied.items()})
-    overview, connections, time, features_tab, security_tab, records_tab = st.tabs(["Overview", "Protocols & connections", "Time analysis", "Feature explorer", "Security predictions", "Network records"])
-    with overview:
-        render_overview(result["labels"], imports)
-    with connections:
-        render_connections(result)
-    with time:
-        render_time(result, applied["interval"])
-    with features_tab:
-        render_features(settings, applied)
-    with security_tab:
+            return None
+        st.session_state["applied_filters"] = dict(batches=batches, protocols=selected_protocols, labels=selected_labels,
+                  port=int(destination_port) if limit_port else None, start=start_value, end=end_value, interval=interval)
+        for key in ["analytics_result", "feature_result", "security_result", "record_results"]:
+            st.session_state.pop(key, None)
+    return st.session_state["applied_filters"]
+
+
+def main():
+    st.set_page_config(page_title="Z-ENG | Security Analytics", page_icon="Z", layout="wide")
+    apply_design()
+    with st.sidebar:
+        st.title("Z-ENG")
+        st.caption("NETWORK SECURITY ANALYTICS")
+        page = st.radio("Workspace", list(PAGE_DESCRIPTIONS), key="workspace_page", label_visibility="collapsed")
+        st.divider()
+    st.caption("Z-ENG / " + page.upper())
+    st.title(page)
+    st.write(PAGE_DESCRIPTIONS[page])
+    if page == "Model evaluation":
+        st.sidebar.caption("Full held-out test set. Database traffic filters do not apply on this page.")
+        render_evaluation()
+        return
+    settings = render_connection()
+    if settings is None:
+        st.info("Connect to PostgreSQL using the sidebar to explore traffic and saved predictions.")
+        return
+    applied = render_traffic_filters(st.session_state["filter_options"])
+    if applied is None:
+        return
+    st.caption(f"Database: {settings['dbname']} on {settings['host']}:{settings['port']}")
+    with st.expander("Active traffic scope"):
+        st.write({k: str(v) for k,v in applied.items()})
+    if page == "Security predictions":
         render_security(settings, applied)
-    with records_tab:
-        render_record_browser(settings, applied)
+        return
+    if page == "Feature explorer":
+        render_features(settings, applied)
+        return
+    if page == "Overview" or page == "Traffic explorer":
+        if "analytics_result" not in st.session_state:
+            try:
+                with st.spinner("Calculating traffic summaries..."):
+                    result = load_analytics(settings, applied)
+                st.session_state["analytics_result"] = result
+                st.session_state["loaded_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            except psycopg.Error as error:
+                st.error("Traffic summaries could not be loaded. Try a narrower scope.")
+                st.code(f"{error.sqlstate}: {error.diag.message_primary or 'Connection failed'}")
+                return
+        result = st.session_state["analytics_result"]
+        st.caption(f"Last loaded {st.session_state['loaded_at']} · traffic charts describe dataset labels.")
+        if page == "Overview":
+            render_overview(result["labels"], st.session_state["filter_options"][0])
+        else:
+            connections, time, records = st.tabs(["Protocols & connections", "Time analysis", "Network records"])
+            with connections:
+                render_connections(result)
+            with time:
+                render_time(result, applied["interval"])
+            with records:
+                render_record_browser(settings, applied)
 
 
 if __name__ == "__main__":

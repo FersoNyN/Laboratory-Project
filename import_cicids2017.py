@@ -1,3 +1,4 @@
+# Task 1
 # This will import a file of CIC-IDS2017/GeneratedLabelledFlows/somefile.CSV into zeng_security database
 
 #Run:     py import_cicids2017.py "C:\Users\fersh\Downloads\CIC IDS 2017\CSVs\GeneratedLabelledFlows\TrafficLabelling\Thursday-WorkingHours-Morning-WebAttacks.pcap_ISCX.csv"

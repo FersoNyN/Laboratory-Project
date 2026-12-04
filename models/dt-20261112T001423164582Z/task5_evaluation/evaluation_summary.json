@@ -1,0 +1,188 @@
+{
+  "model_version": "dt-20261112T001423164582Z",
+  "test_flows": 56711,
+  "metrics": {
+    "accuracy": 0.9907601699846591,
+    "balanced_accuracy": 0.983148144715632,
+    "precision": 0.9822206095791002,
+    "recall": 0.9705987809250628,
+    "f1": 0.9763751127141569,
+    "roc_auc": 0.9938535963702361,
+    "average_precision": 0.9866601960837527,
+    "majority_baseline_accuracy": 0.8032833136428559,
+    "brier_score": 0.008245321100898305,
+    "false_positive_rate": 0.0043024914937987045,
+    "false_negative_rate": 0.029401219074937254,
+    "true_negative": 45359,
+    "false_positive": 196,
+    "false_negative": 328,
+    "true_positive": 10828,
+    "confusion_matrix": [
+      [
+        45359,
+        196
+      ],
+      [
+        328,
+        10828
+      ]
+    ],
+    "confusion_matrix_order": [
+      "BENIGN",
+      "ATTACK"
+    ]
+  },
+  "original_evaluation": {
+    "model": "DecisionTreeClassifier",
+    "max_depth": 8,
+    "min_samples_leaf": 20,
+    "threshold": 0.5,
+    "sampled_flows": 283551,
+    "train_flows": 226840,
+    "test_flows": 56711,
+    "distinct_feature_vectors": 240169,
+    "missing_measurements": 245546,
+    "all_missing_training_features": [],
+    "split": "Fixed first fold of seeded 5-fold StratifiedGroupKFold, grouped by identical cleaned feature vectors",
+    "train_labels": {
+      "BENIGN": 182219,
+      "FTP-Patator": 660,
+      "SSH-Patator": 494,
+      "DDoS": 10405,
+      "PortScan": 12741,
+      "Bot": 155,
+      "Infiltration": 3,
+      "Web Attack - Brute Force": 116,
+      "Web Attack - XSS": 53,
+      "Web Attack - Sql Injection": 3,
+      "DoS slowloris": 487,
+      "DoS Slowhttptest": 424,
+      "DoS Hulk": 18256,
+      "DoS GoldenEye": 824
+    },
+    "test_labels": {
+      "BENIGN": 45555,
+      "FTP-Patator": 155,
+      "SSH-Patator": 113,
+      "DDoS": 2535,
+      "PortScan": 2948,
+      "Bot": 47,
+      "Infiltration": 1,
+      "Web Attack - Brute Force": 37,
+      "Web Attack - XSS": 14,
+      "DoS slowloris": 108,
+      "DoS Slowhttptest": 126,
+      "DoS Hulk": 4842,
+      "DoS GoldenEye": 230
+    },
+    "metrics": {
+      "accuracy": 0.9907601699846591,
+      "balanced_accuracy": 0.983148144715632,
+      "precision": 0.9822206095791002,
+      "recall": 0.9705987809250628,
+      "f1": 0.9763751127141569,
+      "roc_auc": 0.9938535963702361,
+      "average_precision": 0.9866601960837527,
+      "majority_baseline_accuracy": 0.8032833136428559,
+      "confusion_matrix": [
+        [
+          45359,
+          196
+        ],
+        [
+          328,
+          10828
+        ]
+      ],
+      "confusion_matrix_order": [
+        "BENIGN",
+        "ATTACK"
+      ],
+      "true_negative": 45359,
+      "false_positive": 196,
+      "false_negative": 328,
+      "true_positive": 10828
+    },
+    "limitations": [
+      "Within-dataset baseline, not an unseen-day or unseen-network evaluation.",
+      "Identical cleaned vectors cannot cross the split; related sessions and near duplicates still may.",
+      "Existing feature selection inspected the full dataset before this split.",
+      "A uniform sample may omit rare attacks. Scores do not establish production detection quality.",
+      "Leaf attack probabilities are uncalibrated model estimates, not real-world risk probabilities.",
+      "Original nonempty labels other than BENIGN are treated as ATTACK."
+    ],
+    "source_imports": [
+      {
+        "batch_id": 1,
+        "source_file": "Tuesday-WorkingHours.pcap_ISCX.csv",
+        "source_sha256": "ae9c88e10c41a8eb1ff454ae98bc513454925097d0b0b57180f94e79de445815",
+        "row_count": 445909
+      },
+      {
+        "batch_id": 2,
+        "source_file": "Friday-WorkingHours-Afternoon-DDos.pcap_ISCX.csv",
+        "source_sha256": "1f779b4f0d78f9225554c4de53b5a2c07912b60dcd136ee4c5c1d0d2496b7cc4",
+        "row_count": 225745
+      },
+      {
+        "batch_id": 3,
+        "source_file": "Friday-WorkingHours-Afternoon-PortScan.pcap_ISCX.csv",
+        "source_sha256": "7e2ddaa80a5849ba629463296b6128436c161b4a32e8034bb5beae06b0c45e08",
+        "row_count": 286467
+      },
+      {
+        "batch_id": 4,
+        "source_file": "Friday-WorkingHours-Morning.pcap_ISCX.csv",
+        "source_sha256": "c061cd98f39d8054aeaed6244a5129a20b3985983d0d022b860ae8aa07fe8d21",
+        "row_count": 191033
+      },
+      {
+        "batch_id": 5,
+        "source_file": "Monday-WorkingHours.pcap_ISCX.csv",
+        "source_sha256": "96f26aea87d513073769b48ce204c2921791149e1c6225f7db65a3fed7973820",
+        "row_count": 529918
+      },
+      {
+        "batch_id": 6,
+        "source_file": "Thursday-WorkingHours-Afternoon-Infilteration.pcap_ISCX.csv",
+        "source_sha256": "d74238e054023c8bd4d8056650463cadb25c100fb0e26ebd4272c07b5c022c4b",
+        "row_count": 288602
+      },
+      {
+        "batch_id": 9,
+        "source_file": "Thursday-WorkingHours-Morning-WebAttacks.pcap_ISCX.csv",
+        "source_sha256": "e3deaff483d18b53b100a441dff9b8919416df8876b4edcc0f0d1e4bf48397d0",
+        "row_count": 170366
+      },
+      {
+        "batch_id": 10,
+        "source_file": "Wednesday-workingHours.pcap_ISCX.csv",
+        "source_sha256": "ed538e85b84181e8897dedb3d37d365982f44b27eccd67c477581a8b65f3d170",
+        "row_count": 692703
+      }
+    ],
+    "model_version": "dt-20261112T001423164582Z",
+    "sample_fraction": 0.1,
+    "random_seed": 42,
+    "python_version": "3.13.1",
+    "sklearn_version": "1.9.1"
+  },
+  "limitations": [
+    "This is a within-CIC-IDS2017 evaluation. No independent-network or completely held-out-day experiment has been performed by this tool.",
+    "Identical cleaned feature vectors were grouped during the original split, but related sessions and near duplicates can still cross partitions.",
+    "The retained feature set was chosen after examining the full dataset. This prior inspection limits the claim of a completely untouched test set.",
+    "Uniform sampling can omit rare attacks. A label with no test examples has unknown detection performance; even high recall with very few examples is weak evidence.",
+    "The data was collected in a controlled environment in 2017. Network behavior, applications and attack techniques change over time.",
+    "The evaluation treats the dataset labels as ground truth. Labeling or flow-extraction errors can affect apparent false positives and false negatives.",
+    "Binary classification identifies BENIGN versus ATTACK; per-label analysis below measures detection coverage, not attack-type classification.",
+    "Leaf attack scores are uncalibrated model estimates. Neither a high score nor a HIGH review priority confirms an incident or its severity.",
+    "Feature importance and decision paths describe model behavior, not causal proof of malicious activity. Correlated or dataset-specific features can look useful.",
+    "Observed test prevalence affects precision. The same detector can generate a much larger fraction of false alerts in a lower-attack operational environment.",
+    "A flow-based offline classifier is not a validated live intrusion prevention system. These tests do not measure live latency, throughput or resistance to evasion.",
+    "Do not tune feature selection, tree parameters or score thresholds against these inspected test results and then report them as a fresh final evaluation. Use separate validation data and a new untouched final test."
+  ],
+  "input_sha256": {
+    "evaluation.json": "5a13c332998d9b99839c079fa6811406e46e18c9b38b11a0563c993864465467",
+    "test_predictions.csv": "3280071ee6f63011cb0e3f002f94e871373ed186ce31e3d5241231f354fa55fb"
+  }
+}
