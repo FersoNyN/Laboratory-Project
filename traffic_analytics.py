@@ -1,5 +1,5 @@
-#Using streamlit, pandas and plotly, where pandas handles the summary tables, plotly generates interactive charts, and streamlit displays the interface on the browser.
-#To run: py -m streamlit run traffic_analytics.py
+# Using streamlit, pandas and plotly, where pandas handles the summary tables, plotly generates interactive charts, and streamlit displays the interface on the browser.
+# To run: py -m streamlit run traffic_analytics.py
 
 from datetime import datetime
 from ipaddress import ip_address
@@ -136,7 +136,8 @@ def render_overview(labels, imports):
                 st.plotly_chart(figure, width="stretch")
 
     with labels_tab:
-        st.subheader("All source labels")
+        st.subheader("Flow share by source label")
+        st.caption("Percentage of all flows in the applied scope.")
         table = labels[
             ["original_label", "traffic_class", "flow_count", "percentage"]
         ].copy()
@@ -153,7 +154,38 @@ def render_overview(labels, imports):
             "Flows",
             "Share of all flows (%)",
         ]
-        st.dataframe(table, hide_index=True, width="stretch")
+        chart = table.sort_values("Share of all flows (%)", ascending=False).copy()
+        chart["percentage_label"] = chart["Share of all flows (%)"].map(
+            lambda value: f"{value:.4f}%"
+        )
+        figure = px.bar(
+            chart,
+            x="Share of all flows (%)",
+            y="Source label",
+            color="Traffic class",
+            color_discrete_map=COLORS,
+            orientation="h",
+            text="percentage_label",
+            custom_data=["Flows"],
+        )
+        figure.update_traces(
+            textposition="outside",
+            cliponaxis=False,
+            hovertemplate="%{y}<br>%{x:.4f}% of all flows<br>%{customdata[0]:,} flows<extra></extra>",
+        )
+        figure.update_layout(
+            height=max(420, 32 * len(chart) + 110),
+            xaxis=dict(range=[0, 100], ticksuffix="%"),
+            yaxis=dict(
+                title="",
+                categoryorder="array",
+                categoryarray=chart["Source label"].tolist(),
+                autorange="reversed",
+            ),
+            legend=dict(orientation="h", y=1.1),
+            margin=dict(l=10, r=90, t=40, b=35),
+        )
+        st.plotly_chart(figure, width="stretch")
         st.download_button(
             "Download All source labels (CSV)",
             table.to_csv(index=False).encode("utf-8-sig"),
@@ -403,7 +435,7 @@ def render_connections(result, section):
             axis=1,
         )
         st.caption(
-            "Green and red segments show dataset-labeled benign and attack flows; the full bar is the total."
+            "Green and red segments show dataset-labeled benign and attack flows respectively; the full bar is the total."
         )
         st.plotly_chart(traffic_count_chart(ports, "connection_type"), width="stretch")
     else:
@@ -650,7 +682,6 @@ def render_feature_charts(result, feature, interval):
     excluded = int(summary.excluded_flows.sum())
     st.caption(
         f"{title} ({unit}) · {valid:,} valid flows · {excluded:,} excluded values. "
-        "Missing, null, nonnumeric, negative, and values above 1e100 in source units are excluded; zeros are included."
     )
     if not valid:
         st.info("This feature has no usable values in the selected traffic.")
@@ -662,7 +693,6 @@ def render_feature_charts(result, feature, interval):
         st.subheader("Feature distribution by traffic class")
         st.caption(
             "Thirty shared bins on log10(1 + value) show both zeros and large values. "
-            "Percentages are calculated within each traffic class, using valid values only."
         )
         # Include empty bins so each class uses the same continuous range.
         upper = float(histogram.upper.iloc[0])
@@ -722,8 +752,8 @@ def render_feature_charts(result, feature, interval):
     with time_tab:
         st.subheader("Average feature value over time")
         st.caption(
-            f"Mean per flow in each {interval} bucket, grouped by dataset traffic class. "
-            "Missing timestamps are excluded; these are averages, not total traffic volume."
+            f"Mean per flow in each {interval} bucket. "
+            "These are averages."
         )
         if timeline.empty:
             st.info("No valid timestamped feature values match the applied filters.")
@@ -763,9 +793,7 @@ def render_feature_charts(result, feature, interval):
 
 def render_features(settings, filters):
     st.subheader("Explore stored traffic features")
-    st.caption(
-        "Charts read statistics from the JSONB features column and use the applied sidebar filters."
-    )
+    # "Charts read statistics from the JSONB features column and use the applied sidebar filters."
     feature = st.selectbox(
         "Traffic feature",
         list(FEATURES),
@@ -782,7 +810,6 @@ def render_features(settings, filters):
         st.info(
             "Preview uses up to 100,000 matching records in database scan order. "
             "It is not a random or representative sample and may omit attack categories or time periods. "
-            "Sidebar overview totals still cover all matching flows."
         )
     signature = (
         feature,
@@ -806,13 +833,10 @@ def render_features(settings, filters):
             return
     saved = st.session_state.get("feature_result")
     if not saved or saved[0] != signature:
-        st.info(
-            "Click Calculate feature charts for the selected feature, scope, and applied filters."
-        )
         return
     count = int(saved[1]["summary"].selected_flows.sum())
     st.caption(
-        f"Calculation scope: {mode} · {count:,} records used before excluding unavailable measurements."
+        f"Calculation scope: {mode} · {count:,}."
     )
     render_feature_charts(saved[1], feature, filters["interval"])
 
@@ -1071,7 +1095,7 @@ def render_security_results(result, options, interval):
     with trends:
         st.subheader("Predicted attack frequency and security trends")
         st.caption(
-            f"Counts per {interval} using the original traffic timestamps, not the time predictions were generated."
+            f"Counts per {interval} using the original traffic timestamps."
         )
         timeline = result["timeline"]
         if timeline.empty:
@@ -1179,7 +1203,7 @@ def render_security_results(result, options, interval):
     with connections:
         st.subheader("Top suspicious connections")
         st.caption(
-            "Top 10 by predicted attack count. Hover for the endpoints, highest score and one saved model decision path."
+            "Top 10 by predicted attack count. Hover for more information like predicted attacks or a saved model decision path."
         )
         frame = result["suspicious"].copy()
         if frame.empty:
@@ -1213,8 +1237,7 @@ def render_security_results(result, options, interval):
 def render_security(settings, traffic_filters):
     st.subheader("Security predictions")
     st.caption(
-        "View saved model predictions and linked review events. Apply sidebar traffic filters first, "
-        "then load this view. This page does not run or retrain the classifier."
+        "View saved model predictions and linked review events."
     )
     target = (
         settings["host"],
@@ -1237,7 +1260,6 @@ def render_security(settings, traffic_filters):
             return
     saved_models = st.session_state.get("security_models")
     if not saved_models or saved_models[0] != target:
-        st.info("Click Load / refresh prediction models to begin.")
         return
     models = saved_models[1]
     if not models:
@@ -1378,7 +1400,7 @@ def render_evaluation_results(result):
         )
     else:
         st.caption(
-            "Within-dataset evaluation. Attack scores are uncalibrated; performance on another network has not been established."
+            "Within-dataset evaluation."
         )
     columns = st.columns(4)
     for col, name, key in zip(
@@ -1465,9 +1487,6 @@ def render_evaluation_results(result):
             st.write(
                 f"Seed: {metadata.get('random_seed', 'Not recorded')} · Sample fraction: {metadata.get('sample_fraction', 'Not recorded')}"
             )
-            st.caption(
-                "Brier score measures squared probability error (lower is better). It does not by itself establish calibration."
-            )
     with labels_tab:
         st.subheader("Attack detection by source label")
         attack_labels = labels.loc[
@@ -1502,8 +1521,8 @@ def render_evaluation_results(result):
             )
             st.plotly_chart(fig, width="stretch")
         st.caption(
-            "This is binary attack detection grouped by the original label, not multiclass classification. "
-            "Zero test support means not measured; rates based on very few flows are uncertain."
+            "This is binary attack detection grouped by the original label."
+            "Zero test support means not measured; while rates based on very few flows are uncertain."
         )
         unseen = attack_labels.loc[
             attack_labels.test_flows == 0, "source_label"
@@ -1556,9 +1575,6 @@ def render_evaluation_results(result):
             )
     with errors_tab:
         st.subheader("Scores assigned to incorrect decisions")
-        st.caption(
-            "False positives have benign reference labels; false negatives have attack reference labels. Extreme wrong scores reveal confident mistakes."
-        )
         mistakes = frame.loc[frame.outcome.isin(["FP", "FN"])].copy()
         if mistakes.empty:
             st.success("No errors occurred in this evaluation.")
